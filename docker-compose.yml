@@ -1,0 +1,15 @@
+services:
+  subtitle-drill:
+    build: .
+    image: subtitle-drill:local
+    ports:
+      - "8080:8080"
+    environment:
+      PORT: "8080"        # 服务端口
+      BATCH_SIZE: "4"     # 成批模式下攒满多少条才下发
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,urllib.request;urllib.request.urlopen('http://127.0.0.1:'+os.environ['PORT']+'/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
