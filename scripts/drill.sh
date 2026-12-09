@@ -48,3 +48,11 @@ curl -sS "$BASE/stats?format=text"
 
 step "6. 完整 JSON 对照表"
 curl -sS "$BASE/stats"
+
+step "7. 录播带演示：截取 seq 5..7 导出，再回灌到本服务应整包拒收（反复制）"
+curl -sS -D /tmp/drill_tape.h -o /tmp/drill_tape.gz "$BASE/tape?min_seq=5&max_seq=7"
+grep -i 'x-inflated' /tmp/drill_tape.h
+printf '导出正文：\n'
+gzip -dc /tmp/drill_tape.gz
+printf '回灌到已有同号记录的服务（预期 400 + member/offset）：\n'
+curl -sS -X POST "$BASE/tape" --data-binary @/tmp/drill_tape.gz

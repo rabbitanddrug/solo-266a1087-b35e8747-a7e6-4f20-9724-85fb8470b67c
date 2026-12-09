@@ -13,7 +13,7 @@ docker compose up --build        # 服务监听 8080
 或不用 Docker 直接本地运行（仅依赖 Python ≥3.9 标准库）：
 
 ```bash
-python3 server/app.py            # PORT=8080 BATCH_SIZE=4 可用环境变量覆盖
+python3 server/app.py            # PORT=8080 BATCH_SIZE=4 MAX_INFLATED=67108864 可用环境变量覆盖
 ```
 
 ## 一键演练
@@ -37,13 +37,43 @@ python3 server/app.py            # PORT=8080 BATCH_SIZE=4 可用环境变量覆�
 
 | 方法/路径 | 说明 |
 | --- | --- |
-| `POST /subtitles` | 受理一条字幕，body `{"seq": 1, "text": "..."}`，返回受理时刻 |
+| `POST /subtitles` | 受理一条字幕，body `{"seq": 1, "text": "..."}`，返回受理时刻；受理序号全局唯一，同号再提交返回 409 |
 | `POST /mode` | 在线切换 `{"low_latency": true|false}` |
 | `GET /mode` | 当前模式与批大小 |
 | `GET /stream` | gzip 长连接，正文为 NDJSON（每条字幕一行） |
+| `POST /tape?max_bytes=N` | 回灌 gzip 录播带（可多成员、头可选），整包校验合法才逐条按序受理 |
+| `GET /tape?min_seq=&max_seq=` | 导出 gzip 录播带，按受理序只导闭区间；响应头 `X-Inflated` 报实解字节 |
 | `GET /stats` | JSON 对照表：每条字幕的受理/解出时刻、滞后毫秒数、终端压缩正文字节数 |
 | `GET /stats?format=text` | 文本对照表（值班员直接看） |
 | `GET /healthz` | 健康检查 |
+
+### 录播带回灌与导出
+
+录播带是 RFC 1952 gzip，可含多个成员，每个成员的解压内容是 NDJSON（每行
+`{"seq": 整型, "text": 字符串}`）。成员头可带 FEXTRA / FNAME / FCOMMENT / FHCRC。
+
+- `POST /tape?max_bytes=N`：一次请求内**要么整包受理，要么整包拒收**。受理是原子
+  的，全部合法记录按成员、按行顺序进入受理序，随即照常出现在 `/stream`（按
+  `/mode`）与 `/stats`。遇到下列任一情况返回 400，包内所有记录都不会进入 `/stream`
+  或 `/stats`，进程与原长连接照常：
+  - 空包、坏魔数（非 `1f 8b`）、非 deflate（CM≠8）、保留标志位非零；
+  - 成员头/ deflate / 尾部的截断，CRC 或 ISIZE 不符，成员间或包尾的杂字节；
+  - 包内累计解压字节超过 `N`（未传 `max_bytes` 时默认 `MAX_INFLATED`，64 MiB）；
+  - 坏 JSON（非 UTF-8、非对象、`seq`/`text` 类型不符）；
+  - 包内外 `seq` 冲突（与已受理序号重复，或包内重复，整包拒收）。
+
+  错误 body 为 `{"ok":false,"error":...,"member":k,"offset":b}`：`member` 是 **0 起**
+  的问题成员号，`offset` 是该成员起始处的**压缩字节偏移**（从请求体第一个字节算）。
+  同一个成员内有多条记录时，只要有一条坏就拒绝该成员所在整包。
+
+- `GET /tape?min_seq=A&max_seq=B`：按**受理序**导出该闭区间（`min_seq`/`max_seq`
+  可单独省略；无匹配则为空包）。响应 `Content-Type: application/gzip`，正文可被
+  `gzip -d` 或 `gzip.decompress` 直接解压；`X-Inflated` 是响应正文**实际解压后的
+  字节数**（只统计被导出的记录），`X-Tape-Subtitles` 是导出的记录条数。导出的包可
+  原样 `POST /tape` 回灌到空服务；回灌到已有同号记录的服务会被判冲突整包拒收。
+
+内部每条受理记录存成一个独立 gzip 成员，所以导出局部区间只做整数比较与字节拼接，
+**不会为无关历史付解压/重压代价**，该区间与回灌的内存占用也不随总解压量增长。
 
 手动观察原始长连接（另开终端，再提交字幕）：
 
@@ -57,6 +87,7 @@ curl -sN --compressed http://127.0.0.1:8080/stream
 
 ```
 mode: low_latency=false batch_size=4    terminal: connected=true compressed_bytes=309 decoded=8
+tape: subtitles=8 inflated_bytes=309 seq_conflicts=0
  seq  accepted_at   decoded_at      lag_ms  text
    1  07:18:48.773  07:18:49.816    1043.5  各位代表，现在开会
    4  07:18:50.838  07:18:50.838       0.6  下面请张代表发言
@@ -64,6 +95,7 @@ mode: low_latency=false batch_size=4    terminal: connected=true compressed_byte
 
 - `accepted_at`：服务受理该序号字幕的时刻；`decoded_at`：模拟终端从 gzip 流里实际解出该字幕的时刻；`lag_ms`：两者差值。
 - `compressed_bytes`：终端在长连接上收到的压缩正文字节总数（响应为 HTTP/1.0 无分块帧，线上每个字节都是 gzip 流本身）。低延迟模式每条字幕一次 `Z_SYNC_FLUSH`，会多 5 字节的同步标记，字节数略高于成批模式，属正常现象。
+- `tape`：已入录播带的记录条数、这些记录的总解压字节数（导出统计用）、被拒的序号冲突次数。
 
 ## 实现要点
 
@@ -71,9 +103,10 @@ mode: low_latency=false batch_size=4    terminal: connected=true compressed_byte
 - **每条连接独占一个 gzip 压缩上下文**，切换模式不重建流，因此原连接始终可解码。
 - **保序与恰好一次**：字幕与模式切换都作为消息进入每条连接的发送队列，由该连接的处理线程按发生顺序消费；切入低延迟时先把本连接的积压冲刷出去。
 - **成批模式在应用层攒批**：不满 `BATCH_SIZE` 条时一个字节都不下发，所以暂停供稿时终端确实读不到积压；没有定时冲刷，行为对演练完全确定。
+- **录播带按记录存成员**：每条受理记录编码成一个独立 gzip 成员（`encode_record`），导出按受理序拼接成员；回灌在锁外流式解压校验，通过后才在锁内原子受理。
 
 ## 限制（演练定位）
 
 - 直播式推送：连接建立之前受理的字幕不重放；终端断线期间的字幕不重发。
-- 受理/解出日志均在内存中，重启即清空。
-- 同序号重复提交会被全部受理，对照表按各自到达顺序先进先出配对（建议演练时使用唯一序号）。
+- 受理/解出日志与录播带均在内存中，重启即清空；历史总量本身仍随已受理记录增长（局部截取/回灌的额外内存不随历史增长）。
+- 受理序号全局唯一：`POST /subtitles` 与 `POST /tape` 撞号都会拒绝（单条提交 409，整包回灌 400 并整包拒收）。
